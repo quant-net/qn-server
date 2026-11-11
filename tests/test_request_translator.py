@@ -737,8 +737,11 @@ class TestRequestExperimentData:
 
     def test_experiment_data_returns_agent_result_list(self):
         from quantnet_controller.common.request import Request, RequestType
+        from quantnet_mq import Code
 
-        req = Request("req-123", RequestType.EXPERIMENT, {})
+        req = Request(RequestType.EXPERIMENT, {}, rid="req-123")
+        assert req.status.code == Code.RUNNING.value
+        assert req.status.value == "RUNNING"
         assert req.experiment_data is None
 
         req.result = {
@@ -754,6 +757,59 @@ class TestRequestExperimentData:
         assert len(data) == 1
         assert data[0]["agentId"] == "LBNL-Q"
         assert data[0]["result"]["exp_type"] == "spg"
+
+    def test_execute_request_sets_running_then_ok_and_publishes_updates(self):
+        from quantnet_controller.common.request import Request, RequestManager, RequestType
+        from quantnet_mq import Code
+        from unittest.mock import AsyncMock
+
+        observed_statuses = []
+
+        async def _fake_start_experiment(params, handle_result=None):
+            observed_statuses.append(
+                (req.status.code, req.status.value, db_snapshots[-1]["status"]["value"])
+            )
+            return Code.OK
+
+        db_snapshots = []
+        mock_db = MagicMock()
+        mock_db.upsert.side_effect = lambda flt, doc: db_snapshots.append(doc)
+
+        published = []
+        mock_msgclient = MagicMock()
+        mock_msgclient.publish = AsyncMock(side_effect=lambda topic, msg: published.append((topic, msg)))
+
+        mgr = object.__new__(RequestManager)
+        mgr.ctx = MagicMock(msgclient=mock_msgclient)
+        mgr.request_type = RequestType.EXPERIMENT
+        mgr.db_handler = mock_db
+        mgr.translator = MagicMock()
+        mgr.translator.start_experiment = AsyncMock(side_effect=_fake_start_experiment)
+
+        req = Request(RequestType.EXPERIMENT, {"exp_name": "Entanglement Generation", "path": ["LBNL-Q", "UCB-Q"]}, rid="exp-run-1")
+        req.payload = MagicMock(cmd="egpRequest")
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            rc = loop.run_until_complete(mgr._execute_request(req))
+        finally:
+            loop.close()
+            asyncio.set_event_loop(asyncio.new_event_loop())
+        assert rc == Code.OK
+        # While start_experiment was running, status in memory and DB was RUNNING (Code.RUNNING = 8)
+        assert observed_statuses == [(Code.RUNNING.value, "RUNNING", "RUNNING")]
+        # After completion, status is OK (Code.OK = 0)
+        assert req.status.code == Code.OK.value
+        assert req.status.value == "OK"
+        assert db_snapshots[-1]["status"]["value"] == "OK"
+        # Published both RUNNING and OK updates on experiment-{id}
+        assert len(published) == 2
+        assert published[0][0] == "experiment-exp-run-1"
+        assert published[0][1]["status"]["value"] == "RUNNING"
+        assert published[1][0] == "experiment-exp-run-1"
+        assert published[1][1]["status"]["value"] == "OK"
+
 
 
 if __name__ == "__main__":

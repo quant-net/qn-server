@@ -59,7 +59,7 @@ class CalibrationProtocol(ProtocolPlugin):
                 message=agentCalibrationResponse.__name__,
                 calibrations=[
                     {
-                        "phase": "Initializing",
+                        "phase": Code.RUNNING.name,
                         "type": request.payload.parameters["type"],
                         "src": request.payload.parameters["src"],
                         "dst": request.payload.parameters["dst"],

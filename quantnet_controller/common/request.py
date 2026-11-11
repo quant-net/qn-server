@@ -60,7 +60,7 @@ class Request:
         now = datetime.now(timezone.utc)
         self.created_at = now.timestamp()
         self.updated_at = self.created_at
-        self.status = Status(code=Code.OK.value, value=Code.OK.name, message="Request created, not yet started")
+        self.status = Status(code=Code.RUNNING.value, value=Code.RUNNING.name, message="Request created, not yet started")
         # Store func as private attribute (not part of dataclass)
         self._func = None
         self._payload = None
@@ -457,6 +457,30 @@ class RequestManager:
         logger.info(f"Deleted request {rid}")
         return result > 0
 
+    async def _publish_request_update(self, request):
+        """Publish MQTT status update for calibration or experiment requests."""
+        msgclient = getattr(self.ctx, "msgclient", None)
+        if not msgclient:
+            return
+        try:
+            if self.request_type == RequestType.CALIBRATION:
+                await msgclient.publish(f"calibration-{request.id}", request.to_dict())
+            elif self.request_type == RequestType.EXPERIMENT:
+                rtype = getattr(request.payload, "cmd", None)
+                if not rtype and isinstance(request.payload, dict):
+                    rtype = request.payload.get("cmd")
+                rtype = str(rtype) if rtype else "agentExperiment"
+                await msgclient.publish(
+                    f"experiment-{request.id}",
+                    {
+                        "rtype": rtype,
+                        "rid": request.id,
+                        "status": json.loads(request.status.serialize()),
+                    },
+                )
+        except Exception as pub_err:
+            logger.warning(f"Failed to publish request update for {request.id}: {pub_err}")
+
     async def noSchedule(self, request, blocking=True):
         """
         Execute a request immediately without placing it on the queue.
@@ -470,7 +494,7 @@ class RequestManager:
         :returns: Execution result code
         :rtype: Code
         """
-        request.update_status(Code.OK)
+        request.update_status(Code.RUNNING)
         self.db_handler.upsert({"id": request.id}, request.to_dict())
 
         if blocking:
@@ -508,7 +532,7 @@ class RequestManager:
                 await self.process_queue()
 
                 # Wait for this specific request to complete
-                while request.status.code == Code.QUEUED.value:
+                while request.status.code in (Code.QUEUED.value, Code.RUNNING.value):
                     await asyncio.sleep(0.1)  # Poll every 100ms
 
                 # Use the status code directly
@@ -541,8 +565,9 @@ class RequestManager:
         :returns: Normalised execution result code
         :rtype: Code
         """
-        request.update_status(Code.OK)
+        request.update_status(Code.RUNNING)
         self.db_handler.upsert({"id": request.id}, request.to_dict())
+        await self._publish_request_update(request)
 
         try:
             if (
@@ -577,11 +602,7 @@ class RequestManager:
                 request.update_status(Code.OK)
 
             self.db_handler.upsert({"id": request.id}, request.to_dict())
-            if self.request_type == RequestType.CALIBRATION and getattr(self.ctx, "msgclient", None):
-                try:
-                    await self.ctx.msgclient.publish(f"calibration-{request.id}", request.to_dict())
-                except Exception as pub_err:
-                    logger.warning(f"Failed to publish calibration update for {request.id}: {pub_err}")
+            await self._publish_request_update(request)
             return rc
 
         except Exception as e:
@@ -591,11 +612,7 @@ class RequestManager:
             traceback.print_exc()
             request.update_status(Code.FAILED, str(e))
             self.db_handler.upsert({"id": request.id}, request.to_dict())
-            if self.request_type == RequestType.CALIBRATION and getattr(self.ctx, "msgclient", None):
-                try:
-                    await self.ctx.msgclient.publish(f"calibration-{request.id}", request.to_dict())
-                except Exception as pub_err:
-                    logger.warning(f"Failed to publish calibration update for {request.id}: {pub_err}")
+            await self._publish_request_update(request)
             return Code.FAILED
 
     def _normalize_return_code(self, rc):
