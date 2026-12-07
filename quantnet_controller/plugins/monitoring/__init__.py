@@ -38,6 +38,36 @@ class Monitor(MonitoringPlugin):
             elif obj.eventType == EventType.AGENT_STATE:
                 # Capped collection — append-only, old entries auto-evicted
                 await self._state_db.add(obj.as_dict())
+                state_val = str(getattr(obj, "value", "")).upper()
+                if state_val in ("UNKNOWN", "DEAD"):
+                    await self._node_db.update(
+                        {"systemSettings.ID": str(obj.rid)}, "last_seen", 0
+                    )
+                    try:
+                        link_db = AsyncDB().handler(DBmodel.LinkState)
+                        all_links = await link_db.find()
+                        for ldoc in all_links or []:
+                            if (
+                                isinstance(ldoc, dict)
+                                and (ldoc.get("src_cid") == str(obj.rid) or ldoc.get("dst_cid") == str(obj.rid))
+                                and ldoc.get("state") != "DOWN"
+                            ):
+                                updated = {k: v for k, v in ldoc.items() if k != "_id"}
+                                updated["state"] = "DOWN"
+                                await link_db.upsert(
+                                    {
+                                        "src_cid": ldoc.get("src_cid"),
+                                        "dst_cid": ldoc.get("dst_cid"),
+                                        "channel_id": ldoc.get("channel_id"),
+                                    },
+                                    updated,
+                                )
+                    except Exception as link_exc:
+                        logger.debug(f"Could not mark links DOWN for {obj.rid}: {link_exc}")
+                else:
+                    await self._node_db.update(
+                        {"systemSettings.ID": str(obj.rid)}, "last_seen", time.time()
+                    )
                 logger.info(f"{obj.rid} {obj.eventType} is updated : {obj.as_dict()}")
             elif obj.eventType == "linkStateUpdate":
                 self._handle_link_state_update(obj)
@@ -58,11 +88,18 @@ class Monitor(MonitoringPlugin):
         if isinstance(value, str):
             import json as _json
             value = _json.loads(value)
-        logger.info(
-            "Link state update: %s:%s -> %s = %s",
-            value.get("src_cid"), value.get("channel_id"),
-            value.get("dst_cid"), value.get("state"),
-        )
+        if value.get("state_changed", True):
+            logger.info(
+                "Link state update: %s:%s -> %s = %s",
+                value.get("src_cid"), value.get("channel_id"),
+                value.get("dst_cid"), value.get("state"),
+            )
+        else:
+            logger.debug(
+                "Periodic link telemetry update: %s:%s -> %s = %s",
+                value.get("src_cid"), value.get("channel_id"),
+                value.get("dst_cid"), value.get("state"),
+            )
         try:
             import asyncio
             asyncio.create_task(self._update_link_state(value))
@@ -78,27 +115,47 @@ class Monitor(MonitoringPlugin):
             channel_id = str(value.get("channel_id", ""))
             state = str(value.get("state", "DOWN"))
             timestamp = str(value.get("timestamp", ""))
+            state_changed = value.get("state_changed", True)
+            doc = {
+                "src_cid": src_cid,
+                "dst_cid": dst_cid,
+                "channel_id": channel_id,
+                "state": state,
+                "timestamp": timestamp,
+            }
+            for extra_key in (
+                "neighbor_channel_id",
+                "direction",
+                "is_quantum",
+                "last_probe_sent",
+                "last_probe_received",
+                "last_probe_status",
+                "last_probe_id",
+                "probe_tx_count",
+                "probe_rx_count",
+                "probe_ok_count",
+                "probe_fail_count",
+                "last_probe_info",
+                "probe_history",
+            ):
+                if extra_key in value:
+                    doc[extra_key] = value[extra_key]
             await link_db.upsert(
                 {"src_cid": src_cid, "dst_cid": dst_cid, "channel_id": channel_id},
-                {
-                    "src_cid": src_cid,
-                    "dst_cid": dst_cid,
-                    "channel_id": channel_id,
-                    "state": state,
-                    "timestamp": timestamp,
-                },
+                doc,
             )
-            # Notify resource manager to invalidate topology cache
-            if hasattr(self._context, "rm") and self._context.rm:
-                self._context.rm.set_topo_updated()
-            # Notify routing plugin to rebuild its cached graph
-            # Only refresh on states that affect routing (skip INIT which is frequent)
-            if state in ("CONTROL_UP", "QUANTUM_UP", "DOWN"):
-                if hasattr(self._context, "router") and self._context.router:
-                    try:
-                        self._context.router.refresh()
-                    except Exception as e:
-                        logger.debug("Could not notify router of topology change: %s", e)
+            if state_changed:
+                # Notify resource manager to invalidate topology cache
+                if hasattr(self._context, "rm") and self._context.rm:
+                    self._context.rm.set_topo_updated()
+                # Notify routing plugin to rebuild its cached graph
+                # Only refresh on states that affect routing (skip INIT which is frequent)
+                if state in ("CONTROL_UP", "QUANTUM_UP", "DOWN"):
+                    if hasattr(self._context, "router") and self._context.router:
+                        try:
+                            self._context.router.refresh()
+                        except Exception as e:
+                            logger.debug("Could not notify router of topology change: %s", e)
         except Exception as e:
             logger.warning("Could not update link state in DB: %s", e)
 
