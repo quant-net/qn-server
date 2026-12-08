@@ -287,91 +287,9 @@ async def exercise_link_control_rpc(monitor):
     topic = "link/LBNL-Q"
     link_key = ("LBNL-Q", "LBNL-SWITCH", "1")
 
-    # 1. show_detail (outbound on LBNL-Q and inbound on LBNL-SWITCH)
-    resp = json.loads(
-        await client.call(
-            "link.control",
-            {"action": "show_detail", "target": target},
-            topic=topic,
-            timeout=10.0,
-        )
-    )
-    out_data = resp.get("data", {})
-    if resp.get("status") != "ok" or out_data.get("state") != "QUANTUM_UP":
-        return False, f"show_detail expected QUANTUM_UP, got {resp}"
-    if out_data.get("probe_tx_count", 0) < 1 or out_data.get("probe_ok_count", 0) < 1:
-        return False, f"outbound probe telemetry missing in show_detail: {out_data}"
-
-    sw_resp = json.loads(
-        await client.call(
-            "link.control",
-            {"action": "show_detail", "target": "LBNL-Q:1"},
-            topic="link/LBNL-SWITCH",
-            timeout=10.0,
-        )
-    )
-    in_data = sw_resp.get("data", {})
-    if (
-        sw_resp.get("status") != "ok"
-        or in_data.get("probe_rx_count", 0) < 1
-        or not (in_data.get("last_probe_info") or {}).get("detected")
-    ):
-        return False, f"inbound time-tagger telemetry missing on LBNL-SWITCH: {sw_resp}"
-
-    # 2. disconnect -> should transition link to DOWN
-    resp = json.loads(
-        await client.call(
-            "link.control",
-            {"action": "disconnect", "target": target},
-            topic=topic,
-            timeout=10.0,
-        )
-    )
-    if resp.get("status") != "ok":
-        return False, f"disconnect failed: {resp}"
-
-    # Verify DOWN was observed via show_detail history or monitor
-    await asyncio.sleep(0.5)
-    detail_after_disc = json.loads(
-        await client.call(
-            "link.control",
-            {"action": "show_detail", "target": target},
-            topic=topic,
-            timeout=10.0,
-        )
-    )
-    hist_states = [
-        h.get("state") for h in detail_after_disc.get("data", {}).get("history", [])
-    ]
-    if "DOWN" not in hist_states and "DOWN" not in monitor.history.get(link_key, []):
-        return False, f"disconnect did not record DOWN transition: {hist_states}"
-
-    # 3. connect -> initiate hello exchange
-    resp = json.loads(
-        await client.call(
-            "link.control",
-            {"action": "connect", "target": target},
-            topic=topic,
-            timeout=10.0,
-        )
-    )
-    if resp.get("status") != "ok":
-        return False, f"connect failed: {resp}"
-
-    # 4. probe -> trigger explicit on-demand UDP quantum probe once link is up
-    deadline = time.time() + 15.0
-    while time.time() < deadline:
-        probe_resp = json.loads(
-            await client.call(
-                "link.control",
-                {"action": "probe", "target": target},
-                topic=topic,
-                timeout=10.0,
-            )
-        )
-        if probe_resp.get("status") != "ok":
-            return False, f"probe RPC failed: {probe_resp}"
-        detail = json.loads(
+    try:
+        # 1. show_detail (outbound on LBNL-Q and inbound on LBNL-SWITCH)
+        resp = json.loads(
             await client.call(
                 "link.control",
                 {"action": "show_detail", "target": target},
@@ -379,11 +297,109 @@ async def exercise_link_control_rpc(monitor):
                 timeout=10.0,
             )
         )
-        if detail.get("data", {}).get("state") == "QUANTUM_UP":
-            return True, "show_detail -> disconnect -> connect -> probe -> QUANTUM_UP"
-        await asyncio.sleep(1.5)
+        out_data = resp.get("data", {})
+        if resp.get("status") != "ok" or out_data.get("state") != "QUANTUM_UP":
+            return False, f"show_detail expected QUANTUM_UP, got {resp}"
+        if out_data.get("probe_tx_count", 0) < 1 or out_data.get("probe_ok_count", 0) < 1:
+            return False, f"outbound probe telemetry missing in show_detail: {out_data}"
 
-    return False, "Link did not return to QUANTUM_UP after connect + probe"
+        sw_resp = json.loads(
+            await client.call(
+                "link.control",
+                {"action": "show_detail", "target": "LBNL-Q:1"},
+                topic="link/LBNL-SWITCH",
+                timeout=10.0,
+            )
+        )
+        in_data = sw_resp.get("data", {})
+        if (
+            sw_resp.get("status") != "ok"
+            or in_data.get("is_quantum") is not True
+            or in_data.get("probe_rx_count", 0) < 1
+            or not (in_data.get("last_probe_info") or {}).get("detected")
+        ):
+            return False, f"inbound time-tagger telemetry missing on LBNL-SWITCH: {sw_resp}"
+
+        sw_ch4_resp = json.loads(
+            await client.call(
+                "link.control",
+                {"action": "show_detail", "target": "LBNL-Q:4"},
+                topic="link/LBNL-SWITCH",
+                timeout=10.0,
+            )
+        )
+        in_ch4_data = sw_ch4_resp.get("data", {})
+        if sw_ch4_resp.get("status") != "ok" or in_ch4_data.get("is_quantum") is not False:
+            return False, f"LBNL-SWITCH LBNL-Q:4 expected is_quantum=False, got {sw_ch4_resp}"
+
+        # 2. disconnect -> should transition link to DOWN
+        resp = json.loads(
+            await client.call(
+                "link.control",
+                {"action": "disconnect", "target": target},
+                topic=topic,
+                timeout=10.0,
+            )
+        )
+        if resp.get("status") != "ok":
+            return False, f"disconnect failed: {resp}"
+
+        # Verify DOWN was observed via show_detail history or monitor
+        await asyncio.sleep(0.5)
+        detail_after_disc = json.loads(
+            await client.call(
+                "link.control",
+                {"action": "show_detail", "target": target},
+                topic=topic,
+                timeout=10.0,
+            )
+        )
+        hist_states = [
+            h.get("state") for h in detail_after_disc.get("data", {}).get("history", [])
+        ]
+        if "DOWN" not in hist_states and "DOWN" not in monitor.history.get(link_key, []):
+            return False, f"disconnect did not record DOWN transition: {hist_states}"
+
+        # 3. connect -> initiate hello exchange
+        resp = json.loads(
+            await client.call(
+                "link.control",
+                {"action": "connect", "target": target},
+                topic=topic,
+                timeout=10.0,
+            )
+        )
+        if resp.get("status") != "ok":
+            return False, f"connect failed: {resp}"
+
+        # 4. probe -> trigger explicit on-demand UDP quantum probe once link is up
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            probe_resp = json.loads(
+                await client.call(
+                    "link.control",
+                    {"action": "probe", "target": target},
+                    topic=topic,
+                    timeout=10.0,
+                )
+            )
+            if probe_resp.get("status") != "ok":
+                return False, f"probe RPC failed: {probe_resp}"
+            detail = json.loads(
+                await client.call(
+                    "link.control",
+                    {"action": "show_detail", "target": target},
+                    topic=topic,
+                    timeout=10.0,
+                )
+            )
+            if detail.get("data", {}).get("state") == "QUANTUM_UP":
+                return True, "show_detail -> disconnect -> connect -> probe -> QUANTUM_UP"
+            await asyncio.sleep(1.5)
+
+        return False, "Link did not return to QUANTUM_UP after connect + probe"
+    finally:
+        await client.stop()
 
 
 async def main():
