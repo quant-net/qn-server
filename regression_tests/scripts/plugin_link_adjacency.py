@@ -10,7 +10,8 @@ Phase 1: Send EGP immediately after startup (before link convergence).
          This validates that the link-adjacency filter is active.
 
 Phase 2: Subscribe to MQTT monitor topic, wait for all 15 outbound links on
-         the EGP path to reach CONTROL_UP or QUANTUM_UP. Timeout 90s.
+         the EGP path to reach their target state (QUANTUM_UP for quantum
+         channels, CONTROL_UP for classical channels). Timeout 90s.
 
 Phase 3: Send EGP and DQC. Both should succeed now.
 
@@ -56,21 +57,21 @@ AGENTS = {
 # Links that must converge for the EGP path.
 # Path: LBNL-Q -> LBNL-SWITCH -> LBNL-BSM -> LBNL-SWITCH -> UCB-SWITCH -> UCB-Q
 CONVERGENCE_LINKS = {
-    ("LBNL-Q", "LBNL-SWITCH", "1"),      # quantum out
-    ("LBNL-Q", "LBNL-SWITCH", "4"),      # control out
-    ("UCB-Q", "UCB-SWITCH", "1"),         # quantum out
-    ("UCB-Q", "UCB-SWITCH", "4"),         # control out
-    ("LBNL-SWITCH", "LBNL-Q", "2"),      # classic_bsm_result out
-    ("LBNL-SWITCH", "LBNL-Q", "3"),      # classic_clk out
-    ("LBNL-SWITCH", "LBNL-BSM", "11"),   # classic_photon_gen out
-    ("LBNL-SWITCH", "LBNL-BSM", "13"),   # classic_clk out
-    ("LBNL-SWITCH", "LBNL-BSM", "14"),   # quantum out (BSM input 1)
-    ("LBNL-SWITCH", "LBNL-BSM", "15"),   # quantum out (BSM input 2)
-    ("LBNL-SWITCH", "UCB-SWITCH", "99"),   # quantum out (inter-site)
-    ("UCB-SWITCH", "UCB-Q", "2"),          # classic_bsm_result out
-    ("UCB-SWITCH", "UCB-Q", "3"),          # classic_clk out
-    ("UCB-SWITCH", "LBNL-SWITCH", "100"),  # quantum out (inter-site reverse)
-    ("LBNL-BSM", "LBNL-SWITCH", "2"),    # classic_bsm_result out
+    ("LBNL-Q", "LBNL-SWITCH", "1"): "QUANTUM_UP",        # quantum out
+    ("LBNL-Q", "LBNL-SWITCH", "4"): "CONTROL_UP",        # control out
+    ("UCB-Q", "UCB-SWITCH", "1"): "QUANTUM_UP",          # quantum out
+    ("UCB-Q", "UCB-SWITCH", "4"): "CONTROL_UP",          # control out
+    ("LBNL-SWITCH", "LBNL-Q", "2"): "CONTROL_UP",        # classic_bsm_result out
+    ("LBNL-SWITCH", "LBNL-Q", "3"): "CONTROL_UP",        # classic_clk out
+    ("LBNL-SWITCH", "LBNL-BSM", "11"): "CONTROL_UP",     # classic_photon_gen out
+    ("LBNL-SWITCH", "LBNL-BSM", "13"): "CONTROL_UP",     # classic_clk out
+    ("LBNL-SWITCH", "LBNL-BSM", "14"): "QUANTUM_UP",     # quantum out (BSM input 1)
+    ("LBNL-SWITCH", "LBNL-BSM", "15"): "QUANTUM_UP",     # quantum out (BSM input 2)
+    ("LBNL-SWITCH", "UCB-SWITCH", "99"): "QUANTUM_UP",   # quantum out (inter-site)
+    ("UCB-SWITCH", "UCB-Q", "2"): "CONTROL_UP",          # classic_bsm_result out
+    ("UCB-SWITCH", "UCB-Q", "3"): "CONTROL_UP",          # classic_clk out
+    ("UCB-SWITCH", "LBNL-SWITCH", "100"): "QUANTUM_UP",  # quantum out (inter-site reverse)
+    ("LBNL-BSM", "LBNL-SWITCH", "2"): "CONTROL_UP",      # classic_bsm_result out
 }
 
 
@@ -235,19 +236,18 @@ class LinkMonitor:
             log.debug("Error processing monitor message: %s", e)
 
     def check_convergence(self, target_links):
-        """Check if all target links have converged to CONTROL_UP or QUANTUM_UP."""
+        """Check if all target links have reached their exact expected states."""
         failures = []
-        for key in target_links:
+        for key, exp_state in target_links.items():
             actual = self.states.get(key)
-            # Accept CONTROL_UP or QUANTUM_UP for any link
-            if actual in ("CONTROL_UP", "QUANTUM_UP"):
+            if actual == exp_state:
                 continue
             failures.append(key)
         return len(failures) == 0, failures
 
     def convergence_count(self, target_links):
-        """Return count of converged links."""
-        return sum(1 for k in target_links if self.states.get(k) in ("CONTROL_UP", "QUANTUM_UP"))
+        """Return count of links at their exact expected state."""
+        return sum(1 for k, exp_state in target_links.items() if self.states.get(k) == exp_state)
 
 
 async def test_egp(host="localhost"):
@@ -333,8 +333,8 @@ async def main():
             procs.append(start_agent(agent_id, node_config, log_files))
             await asyncio.sleep(0.5)
 
-        log.info("Waiting 10s for agent registration (NOT waiting for convergence)...")
-        await asyncio.sleep(10)
+        log.info("Waiting 3s for agent registration (NOT waiting for convergence)...")
+        await asyncio.sleep(3)
 
         # Send EGP immediately (before convergence)
         log.info("\n" + "="*70)

@@ -66,7 +66,7 @@ AGENTS = {
     "UCB-M": "conf_ucb-m.json",
 }
 
-# Core links required for routing EGP, DQC, BSM, and Link Calibration
+# All 18 outbound links across the 8-agent topology
 CONVERGENCE_LINKS = {
     ("LBNL-Q", "LBNL-SWITCH", "1"): "QUANTUM_UP",
     ("LBNL-Q", "LBNL-SWITCH", "4"): "CONTROL_UP",
@@ -78,9 +78,12 @@ CONVERGENCE_LINKS = {
     ("LBNL-SWITCH", "LBNL-BSM", "13"): "CONTROL_UP",
     ("LBNL-SWITCH", "LBNL-BSM", "14"): "QUANTUM_UP",
     ("LBNL-SWITCH", "LBNL-BSM", "15"): "QUANTUM_UP",
+    ("LBNL-SWITCH", "LBNL-M", "21"): "QUANTUM_UP",
     ("LBNL-SWITCH", "UCB-SWITCH", "99"): "QUANTUM_UP",
     ("UCB-SWITCH", "UCB-Q", "2"): "CONTROL_UP",
     ("UCB-SWITCH", "UCB-Q", "3"): "CONTROL_UP",
+    ("UCB-SWITCH", "UCB-M", "21"): "QUANTUM_UP",
+    ("UCB-SWITCH", "UCB-BSM", "22"): "QUANTUM_UP",
     ("UCB-SWITCH", "LBNL-SWITCH", "100"): "QUANTUM_UP",
     ("LBNL-BSM", "LBNL-SWITCH", "2"): "CONTROL_UP",
 }
@@ -285,8 +288,6 @@ class TelemetryCollector:
             actual = self.link_states.get(key)
             if actual == exp_state:
                 continue
-            if exp_state == "QUANTUM_UP" and actual == "CONTROL_UP":
-                continue
             failures.append(key)
         return len(failures) == 0, failures
 
@@ -331,7 +332,7 @@ async def test_link_control_and_probe(collector, host="localhost"):
             show_resp.get("status") == "ok"
             and target in links
             and detail_resp.get("status") == "ok"
-            and detail_data.get("state") in ("CONTROL_UP", "QUANTUM_UP")
+            and detail_data.get("state") == "QUANTUM_UP"
             and detail_data.get("is_quantum") is True
         )
         show_details = (
@@ -448,7 +449,7 @@ async def test_link_control_and_probe(collector, host="localhost"):
             and disc_ok
             and went_down
             and conn_ok
-            and recovered_state in ("CONTROL_UP", "QUANTUM_UP")
+            and recovered_state == "QUANTUM_UP"
         )
         admin_details = (
             f"set={set_ok}, disconnect->DOWN={went_down}, recovered={recovered_state}"
@@ -838,6 +839,7 @@ OUTAGE_WATCH_LINKS = [
     ("LBNL-SWITCH", "LBNL-BSM", "15"),
     ("UCB-SWITCH", "UCB-Q", "2"),
     ("UCB-SWITCH", "UCB-Q", "3"),
+    ("UCB-SWITCH", "UCB-BSM", "22"),
 ]
 
 
@@ -926,7 +928,8 @@ async def test_agent_stop_and_restart(agent_procs, log_files, collector, topo_di
                 break
             await asyncio.sleep(1.0)
 
-        # Verify controller getinfo(type="node") reports UNKNOWN for stopped agents and IN_SPEC for running Q/Switch/BSM agents
+        # Verify controller getinfo(type="node") reports UNKNOWN for stopped agents
+        # and IN_SPEC for running Q/Switch/BSM agents
         node_info_raw = json.loads(
             await client.call("getinfo", {"type": "node", "parameters": {}}, timeout=15.0)
         )
@@ -960,7 +963,7 @@ async def test_agent_stop_and_restart(agent_procs, log_files, collector, topo_di
         for sw in ("LBNL-SWITCH", "UCB-SWITCH"):
             await client.call(
                 "link.control",
-                {"action": "set", "param": "hold-time", "value": 30},
+                {"action": "set", "param": "hold-time", "value": 15},
                 topic=f"rpc/{sw}",
                 timeout=10.0,
             )
@@ -1001,8 +1004,10 @@ async def test_agent_stop_and_restart(agent_procs, log_files, collector, topo_di
             except Exception:
                 pass
 
-        # 6. Wait for all 15 core links in CONVERGENCE_LINKS to re-converge
-        log.info("Waiting for all 15 core links to re-converge after agent restart (timeout: 60s)...")
+        # 6. Wait for all links in CONVERGENCE_LINKS to re-converge
+        log.info(
+            f"Waiting for all {len(CONVERGENCE_LINKS)} links to re-converge after agent restart (timeout: 60s)..."
+        )
         reconverged = False
         failures = []
         elapsed = 0
@@ -1011,7 +1016,7 @@ async def test_agent_stop_and_restart(agent_procs, log_files, collector, topo_di
             elapsed += 2
             reconverged, failures = collector.check_convergence(CONVERGENCE_LINKS)
             n_ok = len(CONVERGENCE_LINKS) - len(failures)
-            log.info(f"[restart +{elapsed:2d}s] {n_ok}/{len(CONVERGENCE_LINKS)} core links re-converged")
+            log.info(f"[restart +{elapsed:2d}s] {n_ok}/{len(CONVERGENCE_LINKS)} links re-converged")
             if reconverged:
                 break
 
@@ -1089,9 +1094,9 @@ async def main():
             agent_procs[agent_id] = start_agent(agent_id, node_config, log_files)
             await asyncio.sleep(0.4)
 
-        # 4. Wait 5s for registration, then test pre-convergence routing gate
-        log.info("Waiting 5s for initial agent registration...")
-        await asyncio.sleep(5)
+        # 4. Wait 3s for registration, then test pre-convergence routing gate
+        log.info("Waiting 3s for initial agent registration...")
+        await asyncio.sleep(3)
         log.info("Phase 1: Testing pre-convergence EGP routing gate...")
         early_egp_ok, early_egp_details = await test_egp(expect_reject=True)
         summary_rows.append(("1. Pre-Convergence Gate", early_egp_ok, early_egp_details))

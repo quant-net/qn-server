@@ -139,13 +139,13 @@ def start_agent(agent_id, node_config):
     """Start a quantnet agent as a subprocess with output redirection."""
     logfile = os.path.join(tempfile.gettempdir(), f"link_adj_{agent_id}.log")
     log_file = open(logfile, "w")
-    
+
     # Create a local agent.cfg with workspace-absolute paths
     local_agent_cfg = make_local_agent_cfg(
         WORKSPACE,
         os.path.join(WORKSPACE, "qn-agent", "config", "agent.cfg")
     )
-    
+
     cmd = [
         sys.executable,
         "-m", "quantnet_agent.cli",
@@ -190,7 +190,7 @@ def check_logs(procs):
     EXCLUDE_PATTERNS = [
         "Timeout awaiting RPC response",  # Expected with --no-repl
     ]
-    
+
     errors = []
     for proc in procs:
         if not hasattr(proc, "_logfile"):
@@ -200,12 +200,14 @@ def check_logs(procs):
                 proc._log_file.flush()
             with open(proc._logfile) as f:
                 log_content = f.read()
-            
+
             for pattern in ERROR_PATTERNS:
                 if pattern in log_content:
                     # Extract the matching lines for context, excluding acceptable ones
-                    matching_lines = [line for line in log_content.split('\n') 
-                                    if pattern in line and not any(exc in line for exc in EXCLUDE_PATTERNS)]
+                    matching_lines = [
+                        line for line in log_content.split('\n')
+                        if pattern in line and not any(exc in line for exc in EXCLUDE_PATTERNS)
+                    ]
                     if matching_lines:
                         errors.append(f"{os.path.basename(proc._logfile)}: {pattern} found")
                         # Only report first 3 matching lines to avoid spam
@@ -222,6 +224,7 @@ class LinkMonitor:
 
     def __init__(self, known_cids):
         self.states = {}  # (src, dst, ch) -> state
+        self.latest_values = {}  # (src, dst, ch) -> full linkStateUpdate value dict
         self.known_cids = known_cids
 
     async def on_message(self, msg):
@@ -236,21 +239,40 @@ class LinkMonitor:
                 return  # Filter out events from other agents
             key = (src, value["dst_cid"], str(value["channel_id"]))
             self.states[key] = value["state"]
+            self.latest_values[key] = value
         except Exception as e:
             log.debug("Error processing monitor message: %s", e)
 
     def check_convergence(self, expected):
-        """Check if all expected links have converged to their target state."""
+        """Check if all expected links have converged to their exact target state."""
         failures = []
         for key, exp_state in expected.items():
             actual = self.states.get(key)
-            # Accept CONTROL_UP for QUANTUM_UP (probe may be slow with dummy drivers)
             if actual == exp_state:
-                continue
-            if exp_state == "QUANTUM_UP" and actual == "CONTROL_UP":
                 continue
             failures.append(key)
         return len(failures) == 0, failures
+
+
+def verify_monitor_telemetry(monitor, expected):
+    """Verify is_quantum flags and probe counts from MsgServer monitor telemetry."""
+    for key, exp_state in sorted(expected.items()):
+        val = monitor.latest_values.get(key)
+        if not val:
+            return False, f"Missing monitor telemetry for {key}"
+        is_quantum = val.get("is_quantum")
+        if exp_state == "QUANTUM_UP":
+            if is_quantum is not True:
+                return False, f"{key} expected is_quantum=True in monitor event, got {is_quantum}"
+            if val.get("probe_ok_count", 0) < 1 or val.get("probe_rx_count", 0) < 1:
+                return False, (
+                    f"{key} missing probe telemetry in monitor event: "
+                    f"ok={val.get('probe_ok_count')}, rx={val.get('probe_rx_count')}"
+                )
+        else:
+            if is_quantum is not False:
+                return False, f"{key} expected is_quantum=False in monitor event, got {is_quantum}"
+    return True, "All 18 links verified via MsgServer monitor telemetry (9 quantum + 9 classical)"
 
 
 def print_summary(monitor, expected):
@@ -266,7 +288,7 @@ def print_summary(monitor, expected):
         exp_state = expected[key]
         actual = monitor.states.get(key, "NONE")
 
-        if actual == exp_state or (exp_state == "QUANTUM_UP" and actual == "CONTROL_UP"):
+        if actual == exp_state:
             status = "OK"
         else:
             status = "FAIL"
@@ -276,9 +298,7 @@ def print_summary(monitor, expected):
 
     print("-" * 70)
     total = len(expected)
-    converged = sum(1 for k in expected if monitor.states.get(k) in [
-        expected[k], "CONTROL_UP" if expected[k] == "QUANTUM_UP" else expected[k]
-    ])
+    converged = sum(1 for k in expected if monitor.states.get(k) == expected[k])
     print(f"Total: {converged}/{total} links converged")
     print("=" * 70)
     return all_ok
@@ -340,7 +360,22 @@ async def main():
         # 5. Print summary
         all_ok = print_summary(monitor, EXPECTED_LINKS)
 
-        # 6. Check logs for errors before declaring success
+        if not converged or not all_ok:
+            log.error(
+                f"FAILED: Only {max_converged_count}/{len(EXPECTED_LINKS)} links converged "
+                f"(peak at {max_converged_time}s). Strict 18/18 convergence required."
+            )
+            return False
+
+        # 6. Verify is_quantum flags and probe telemetry from MsgServer monitor events
+        log.info("Verifying linkStateUpdate monitor telemetry...")
+        telem_ok, telem_msg = verify_monitor_telemetry(monitor, EXPECTED_LINKS)
+        if not telem_ok:
+            log.error("FAILED monitor telemetry verification: %s", telem_msg)
+            return False
+        log.info("Monitor telemetry verification passed: %s", telem_msg)
+
+        # 7. Check logs for errors before declaring success
         log.info("Checking process logs for errors...")
         log_errors = check_logs(procs)
         if log_errors:
@@ -349,23 +384,8 @@ async def main():
                 log.error(err)
             return False
 
-        # Success if we achieved full convergence OR if most links converged at some point
-        if converged:
-            log.info("SUCCESS: All links converged to expected states")
-            return True
-
-        # Consider success if at least 15/18 links reached their expected state at some point.
-        # Note: The 3 links to M-nodes (measurement-only) may not establish bilateral
-        # communication if those nodes don't send hellos back, which is acceptable.
-        if max_converged_count >= 15:
-            log.info(f"SUCCESS: {max_converged_count}/{len(EXPECTED_LINKS)} links converged to expected " +
-                    f"states at peak (at {max_converged_time}s). Links to M-nodes may stay INIT if nodes " +
-                    "don't respond")
-            return True
-
-        log.error(f"FAILED: Only {max_converged_count}/{len(EXPECTED_LINKS)} links converged. " +
-                 "Expected at least 15 to reach their expected state")
-        return False
+        log.info("SUCCESS: All 18/18 links converged strictly to expected states")
+        return True
 
     finally:
         log.info("Terminating processes...")

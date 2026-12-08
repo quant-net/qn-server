@@ -138,13 +138,13 @@ def start_agent(agent_id, node_config):
     """Start a quantnet agent as a subprocess with output redirection."""
     logfile = os.path.join(tempfile.gettempdir(), f"link_recovery_{agent_id}.log")
     log_file = open(logfile, "w")
-    
+
     # Create a local agent.cfg with workspace-absolute paths
     local_agent_cfg = make_local_agent_cfg(
         WORKSPACE,
         os.path.join(WORKSPACE, "qn-agent", "config", "agent.cfg")
     )
-    
+
     cmd = [
         sys.executable,
         "-m", "quantnet_agent.cli",
@@ -189,7 +189,7 @@ def check_logs(procs):
     EXCLUDE_PATTERNS = [
         "Timeout awaiting RPC response",  # Expected with --no-repl
     ]
-    
+
     errors = []
     for proc in procs:
         if not hasattr(proc, "_logfile"):
@@ -199,12 +199,14 @@ def check_logs(procs):
                 proc._log_file.flush()
             with open(proc._logfile) as f:
                 log_content = f.read()
-            
+
             for pattern in ERROR_PATTERNS:
                 if pattern in log_content:
                     # Extract the matching lines for context, excluding acceptable ones
-                    matching_lines = [line for line in log_content.split('\n') 
-                                    if pattern in line and not any(exc in line for exc in EXCLUDE_PATTERNS)]
+                    matching_lines = [
+                        line for line in log_content.split('\n')
+                        if pattern in line and not any(exc in line for exc in EXCLUDE_PATTERNS)
+                    ]
                     if matching_lines:
                         errors.append(f"{os.path.basename(proc._logfile)}: {pattern} found")
                         # Only report first 3 matching lines to avoid spam
@@ -243,10 +245,7 @@ class LinkMonitor:
         failures = []
         for key, exp_state in expected.items():
             actual = self.states.get(key)
-            # Accept CONTROL_UP for QUANTUM_UP (probe may be slow with dummy drivers)
             if actual == exp_state:
-                continue
-            if exp_state == "QUANTUM_UP" and actual == "CONTROL_UP":
                 continue
             failures.append(key)
         return len(failures) == 0, failures
@@ -265,7 +264,7 @@ def print_summary(monitor, expected):
         exp_state = expected[key]
         actual = monitor.states.get(key, "NONE")
 
-        if actual == exp_state or (exp_state == "QUANTUM_UP" and actual == "CONTROL_UP"):
+        if actual == exp_state:
             status = "OK"
         else:
             status = "FAIL"
@@ -275,9 +274,7 @@ def print_summary(monitor, expected):
 
     print("-" * 70)
     total = len(expected)
-    converged = sum(1 for k in expected if monitor.states.get(k) in [
-        expected[k], "CONTROL_UP" if expected[k] == "QUANTUM_UP" else expected[k]
-    ])
+    converged = sum(1 for k, exp_state in expected.items() if monitor.states.get(k) == exp_state)
     print(f"Total: {converged}/{total} links converged")
     print("=" * 70)
     return all_ok
@@ -319,7 +316,6 @@ async def main():
         await server.start()
 
         log.info("Waiting for initial convergence (timeout: 120s)...")
-        # Note: We accept 15/18 as convergence (3 M-node links may stay INIT)
         timeout = 120
         interval = 3
         elapsed = 0
@@ -336,8 +332,8 @@ async def main():
             if is_converged:
                 break
 
-        if max_converged_count < 15:
-            log.error("FAIL: Initial convergence did not reach 15/18 links")
+        if max_converged_count < len(EXPECTED_LINKS):
+            log.error(f"FAIL: Initial convergence did not reach {len(EXPECTED_LINKS)}/{len(EXPECTED_LINKS)} links")
             print_summary(monitor, EXPECTED_LINKS)
             return False
 
@@ -391,12 +387,13 @@ async def main():
         # Accept any recovery as success (even partial). Full recovery (15/18) is ideal
         # but the main test is that nothing crashes and no InvalidStateError occurs.
         if max_recovered_count == 0:
-            log.warning("WARNING: No links recovered after broker restart. This may indicate "
-                       "agents failed to reconnect or republish link states.")
+            log.warning(
+                "WARNING: No links recovered after broker restart. This may indicate "
+                "agents failed to reconnect or republish link states."
+            )
             # Don't fail the test yet — check logs for actual errors
         else:
             log.info(f"Links recovered: {max_recovered_count}/18")
-
 
         # Phase 4: Check logs for errors
         log.info("\nPhase 4: Checking logs for errors...")
